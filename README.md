@@ -1,5 +1,5 @@
 # John.
-## 🔥 John
+## 🔥 John.
 
 **A Telegram bot that roasts your friends in one sentence. Then waits for the next victim.**
 
@@ -101,14 +101,14 @@ Every roast is assembled from a few ingredients, so John doesn't sound the same 
 
 ---
 
-## 🚀 Set it up yourself
+## 🚀 Make your own John
 
 You need a free [Cloudflare account](https://dash.cloudflare.com/sign-up), [Node.js](https://nodejs.org/) (version 22 or newer), and a bot token from Telegram's [@BotFather](https://t.me/BotFather) (send it `/newbot`).
 
 **1. Get the code and install the tools**
 
 ```bash
-git clone https://github.com/Maxorin/John.git
+git clone https://github.com/Maxorin/John..git
 cd John
 npm install
 ```
