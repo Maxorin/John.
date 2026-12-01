@@ -1,3 +1,5 @@
+import { Bot, InlineKeyboard, webhookCallback } from "grammy";
+
 const BOT_USERNAME = "john_roaster_bot";
 
 // ---------- helpers ----------
@@ -878,6 +880,158 @@ async function verifyAccessJwt(request, env) {
   }
 }
 
+// ---------- Telegram settings menu (grammy) ----------
+const CHANCE_FIELDS = {
+  vulgarityChance: "Vulgarity",
+  fillerChance: "Filler words",
+  referenceChance: "References",
+};
+const EDIT_FIELDS = {
+  vulgarities: { label: "Vulgarities list", list: true },
+  fillerWords: { label: "Filler words list", list: true },
+  referencePool: { label: "References list", list: true },
+  roastAngles: { label: "Roast angles", list: true },
+  bannedPhrases: { label: "Banned phrases", list: false },
+  fallbackReply: { label: "Fallback reply", list: false },
+  noTextReply: { label: "No-text reply", list: false },
+};
+
+function pendingKey(userId) {
+  return "pending-edit:" + userId;
+}
+
+async function savePreferences(env, identity, preferences) {
+  const checked = normalizePreferences(preferences); // throws if something is invalid
+  await env.PREFERENCES_DB.prepare(
+    `INSERT INTO requester_preferences
+       (requester_key, telegram_user_id, telegram_handle, preferences_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(requester_key) DO UPDATE SET
+       preferences_json = excluded.preferences_json,
+       updated_at = excluded.updated_at`
+  ).bind(
+    identity.key,
+    identity.telegramUserId,
+    identity.telegramHandle,
+    JSON.stringify(checked),
+    new Date().toISOString()
+  ).run();
+  return checked;
+}
+
+function settingsText(p) {
+  return "⚙️ Your John settings\n\nTap the buttons to change them.";
+}
+
+function settingsKeyboard(p) {
+  const kb = new InlineKeyboard();
+  kb.text("➖", "num:maxWords:-5")
+    .text("Max words: " + p.maxWords, "noop")
+    .text("➕", "num:maxWords:5")
+    .row();
+  for (const [key, label] of Object.entries(CHANCE_FIELDS)) {
+    kb.text("➖", `chance:${key}:-0.1`)
+      .text(`${label}: ${Math.round(p[key] * 100)}%`, "noop")
+      .text("➕", `chance:${key}:0.1`)
+      .row();
+  }
+  for (const [key, info] of Object.entries(EDIT_FIELDS)) {
+    kb.text("✏️ " + info.label, "edit:" + key).row();
+  }
+  kb.text("♻️ Reset to defaults", "reset");
+  return kb;
+}
+
+function createSettingsBot(env) {
+  const bot = new Bot(env.BOT_TOKEN);
+
+  // If something breaks, log it instead of making Telegram retry forever
+  bot.catch((err) => console.log("SETTINGS BOT ERROR:", err.message));
+
+  async function showMenu(ctx) {
+    const identity = getRequesterIdentity(ctx.from);
+    const prefs = await loadRequesterPreferences(env, identity);
+    await ctx.reply(settingsText(prefs), { reply_markup: settingsKeyboard(prefs) });
+  }
+
+  bot.command("start", (ctx) =>
+    ctx.reply("I'm John. In a group, reply to a message and tag me to roast it. Send /settings to change how I roast you.")
+  );
+
+  bot.command("settings", async (ctx) => {
+    if (ctx.chat.type !== "private") {
+      return ctx.reply("Message me privately to change your settings.");
+    }
+    await showMenu(ctx);
+  });
+
+  bot.command("cancel", async (ctx) => {
+    await env.BOT_KV.delete(pendingKey(ctx.from.id));
+    await ctx.reply("Cancelled.");
+  });
+
+  // Button presses
+  bot.on("callback_query:data", async (ctx) => {
+    const identity = getRequesterIdentity(ctx.from);
+    const [action, field, amount] = ctx.callbackQuery.data.split(":");
+    if (action === "noop") return ctx.answerCallbackQuery();
+
+    let prefs = await loadRequesterPreferences(env, identity);
+
+    if (action === "num") {
+      const next = Math.min(50, Math.max(5, prefs.maxWords + Number(amount)));
+      prefs = await savePreferences(env, identity, { ...prefs, maxWords: next });
+    } else if (action === "chance" && field in CHANCE_FIELDS) {
+      const next = Math.round((prefs[field] + Number(amount)) * 10) / 10;
+      prefs = await savePreferences(env, identity, {
+        ...prefs,
+        [field]: Math.min(1, Math.max(0, next)),
+      });
+    } else if (action === "reset") {
+      prefs = await savePreferences(env, identity, DEFAULT_PREFERENCES);
+    } else if (action === "edit" && field in EDIT_FIELDS) {
+      const info = EDIT_FIELDS[field];
+      await env.BOT_KV.put(pendingKey(ctx.from.id), field, { expirationTtl: 600 });
+      const current = info.list ? prefs[field].join("\n") : prefs[field];
+      await ctx.answerCallbackQuery();
+      return ctx.reply(
+        `Editing "${info.label}".\n\nCurrent value:\n${current.slice(0, 3000)}\n\n` +
+        (info.list ? "Send the new list, one item per line." : "Send the new text.") +
+        "\nSend /cancel to stop."
+      );
+    }
+
+    await ctx.answerCallbackQuery();
+    try {
+      await ctx.editMessageText(settingsText(prefs), { reply_markup: settingsKeyboard(prefs) });
+    } catch (_) { /* "message not modified" is harmless */ }
+  });
+
+  // The user's reply after pressing an Edit button
+  bot.on("message:text", async (ctx) => {
+    if (ctx.chat.type !== "private") return;
+    const field = await env.BOT_KV.get(pendingKey(ctx.from.id));
+    if (!field || !(field in EDIT_FIELDS)) return;
+
+    const identity = getRequesterIdentity(ctx.from);
+    const prefs = await loadRequesterPreferences(env, identity);
+    const text = ctx.message.text.trim();
+    const value = EDIT_FIELDS[field].list
+      ? text.split("\n").map((line) => line.trim()).filter(Boolean)
+      : text;
+
+    try {
+      await savePreferences(env, identity, { ...prefs, [field]: value });
+    } catch (err) {
+      return ctx.reply("That didn't work: " + err.message + "\nTry again, or send /cancel.");
+    }
+    await env.BOT_KV.delete(pendingKey(ctx.from.id));
+    await ctx.reply("Saved ✅ Send /settings to see the menu again.");
+  });
+
+  return bot;
+}
+
 // ---------- main handler ----------
 export default {
   async fetch(request, env, ctx) {
@@ -920,8 +1074,19 @@ export default {
       return new Response("Forbidden", { status: 403 });
     }
 
+    const forGrammy = request.clone(); // keep an unread copy for grammy
     const update = await request.json();
-    const msg = update.message;
+
+    // Button presses, and private messages that aren't a "reply + tag John" roast request
+    const privateMsg = update.message && update.message.chat.type === "private";
+    const isRoastRequest = privateMsg && update.message.reply_to_message && isPinged(update.message);
+    if (update.callback_query || (privateMsg && !isRoastRequest)) {
+      return webhookCallback(createSettingsBot(env), "cloudflare-mod", {
+        secretToken: env.WEBHOOK_SECRET,
+      })(forGrammy);
+    }
+
+const msg = update.message;
 
     if (!msg) return new Response("OK");
     if (msg.from && msg.from.is_bot) return new Response("OK");
