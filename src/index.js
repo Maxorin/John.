@@ -1065,7 +1065,7 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return new Response("ß.build4.251026 ExREL Lambda System");
+      return new Response("v1.0.011226 ExREL Lambdasystems. Did you mean to POST instead?");
     }
 
     const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
